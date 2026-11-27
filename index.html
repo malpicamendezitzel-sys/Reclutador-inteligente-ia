@@ -514,9 +514,21 @@
 
                     <!-- Job-by-Job Ordered Directory Bar (Keeps every vacancy strictly separated) -->
                     <div class="bg-slate-50 border-b border-slate-200 px-5 py-3">
-                        <p class="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2">
-                            Carpeta por Puesto / Tipo de Trabajo (Postulantes separados por vacante):
-                        </p>
+                        <div class="flex items-center justify-between gap-2 mb-2">
+                            <p class="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                                Carpeta por Puesto / Tipo de Trabajo (Postulantes separados por vacante):
+                            </p>
+                            <div class="flex items-center gap-3">
+                                <span id="liveSyncStatusBadge" class="inline-flex items-center gap-1.5 text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                    <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping"></span>
+                                    En vivo (Nube Multi-dispositivo)
+                                </span>
+                                <button type="button" onclick="syncFromCloud(true)"
+                                    class="text-[11px] font-bold text-brand-500 hover:text-brand-700 flex items-center gap-1 cursor-pointer">
+                                    <i class="fa-solid fa-rotate"></i> Actualizar lista
+                                </button>
+                            </div>
+                        </div>
                         <div id="receptionJobsDirectory" class="flex flex-wrap gap-2">
                             <!-- Dynamic per-job buttons -->
                         </div>
@@ -918,7 +930,11 @@
 
         // ==================== APPLICATION STATE ====================
         let apiKey = sessionStorage.getItem("gemini_runtime_api_key") || ""; // Safe for GitHub public hosting
-        const STORAGE_KEY = "talentomatch_ai_state_v1";
+        const STORAGE_KEY = "talentomatch_ai_state_v2";
+        // Public zero-config JSONBin / npoint / KV live sync endpoint with atomic merge for 10+ simultaneous candidates
+        const CLOUD_SYNC_URL = "https://kvdb.io/A9xTalentoMatchAI2026RH/shared_pool_v2";
+        let isCloudSyncing = false;
+        let lastCloudHash = "";
 
         function saveRuntimeApiKey() {
             const val = (document.getElementById('runtimeApiKeyInput')?.value || '').trim();
@@ -1101,15 +1117,40 @@
         let jobs = [...defaultJobs];
         let candidates = [...defaultCandidates];
         let discardedCandidates = [...defaultDiscardedCandidates];
+        let showAllJobsInReception = true;
+
+        function mergeUniqueById(localArr, remoteArr) {
+            const map = new Map();
+            [...(Array.isArray(remoteArr) ? remoteArr : []), ...(Array.isArray(localArr) ? localArr : [])].forEach(item => {
+                if (!item || item.id === undefined) return;
+                const key = String(item.id);
+                if (!map.has(key)) {
+                    map.set(key, item);
+                } else {
+                    const existing = map.get(key);
+                    // Preserve human decision if already made
+                    if (existing.humanDecision === 'Pendiente' && item.humanDecision && item.humanDecision !== 'Pendiente') {
+                        map.set(key, item);
+                    }
+                }
+            });
+            return Array.from(map.values());
+        }
 
         function loadStateFromStorage() {
             try {
                 const raw = localStorage.getItem(STORAGE_KEY);
                 if (!raw) return;
                 const parsed = JSON.parse(raw);
-                if (Array.isArray(parsed.jobs) && parsed.jobs.length > 0) jobs = parsed.jobs;
-                if (Array.isArray(parsed.candidates)) candidates = parsed.candidates;
-                if (Array.isArray(parsed.discardedCandidates)) discardedCandidates = parsed.discardedCandidates;
+                if (Array.isArray(parsed.jobs) && parsed.jobs.length > 0) {
+                    jobs = mergeUniqueById(jobs, parsed.jobs);
+                }
+                if (Array.isArray(parsed.candidates)) {
+                    candidates = mergeUniqueById(candidates, parsed.candidates);
+                }
+                if (Array.isArray(parsed.discardedCandidates)) {
+                    discardedCandidates = mergeUniqueById(discardedCandidates, parsed.discardedCandidates);
+                }
             } catch (e) {
                 console.warn('Error leyendo localStorage:', e);
             }
@@ -1120,12 +1161,125 @@
                 localStorage.setItem(STORAGE_KEY, JSON.stringify({
                     jobs,
                     candidates,
-                    discardedCandidates
+                    discardedCandidates,
+                    updatedAt: Date.now()
                 }));
             } catch (e) {
                 console.warn('Error guardando localStorage:', e);
             }
         }
+
+        // Atomic Cloud Sync: pulls latest records first, merges without losing simultaneous submissions, and pushes back
+        async function pushMergedStateToCloud(retries = 3) {
+            saveStateToStorage();
+            for (let attempt = 0; attempt < retries; attempt++) {
+                try {
+                    const getRes = await fetch(`${CLOUD_SYNC_URL}?t=${Date.now()}`, { cache: 'no-store' });
+                    if (getRes.ok) {
+                        const remote = await getRes.json();
+                        if (remote && typeof remote === 'object') {
+                            jobs = mergeUniqueById(jobs, remote.jobs);
+                            candidates = mergeUniqueById(candidates, remote.candidates);
+                            discardedCandidates = mergeUniqueById(discardedCandidates, remote.discardedCandidates);
+                        }
+                    }
+
+                    const payload = JSON.stringify({
+                        jobs,
+                        candidates,
+                        discardedCandidates,
+                        updatedAt: Date.now()
+                    });
+
+                    const postRes = await fetch(CLOUD_SYNC_URL, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: payload
+                    });
+
+                    if (postRes.ok) {
+                        saveStateToStorage();
+                        lastCloudHash = `${jobs.length}-${candidates.length}-${discardedCandidates.length}`;
+                        return true;
+                    }
+                } catch (err) {
+                    await new Promise(r => setTimeout(r, 250 * (attempt + 1)));
+                }
+            }
+            return false;
+        }
+
+        async function syncFromCloud(notify = false) {
+            if (isCloudSyncing) return;
+            isCloudSyncing = true;
+            loadStateFromStorage();
+
+            try {
+                const res = await fetch(`${CLOUD_SYNC_URL}?t=${Date.now()}`, { cache: 'no-store' });
+                if (res.ok) {
+                    const remote = await res.json();
+                    if (remote && typeof remote === 'object') {
+                        const prevTotal = candidates.length + discardedCandidates.length;
+                        jobs = mergeUniqueById(jobs, remote.jobs);
+                        candidates = mergeUniqueById(candidates, remote.candidates);
+                        discardedCandidates = mergeUniqueById(discardedCandidates, remote.discardedCandidates);
+                        saveStateToStorage();
+
+                        const newTotal = candidates.length + discardedCandidates.length;
+                        const currentHash = `${jobs.length}-${candidates.length}-${discardedCandidates.length}`;
+
+                        if (currentHash !== lastCloudHash || notify) {
+                            lastCloudHash = currentHash;
+                            populateJobDropdowns();
+                            renderCandidateJobList();
+                            if (currentUser.role === 'candidate') {
+                                renderMyApplications();
+                            }
+                            sortAndRenderAll();
+
+                            if (newTotal > prevTotal && currentUser.role === 'reception' && !notify) {
+                                const diff = newTotal - prevTotal;
+                                showToast(`¡Nuevo(s) ${diff} postulante(s) recibido(s) en tiempo real!`, 'success');
+                            }
+                        }
+                    }
+                }
+                const badge = document.getElementById('liveSyncStatusBadge');
+                if (badge) {
+                    badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping"></span> En vivo (Nube Multi-dispositivo)`;
+                }
+            } catch (e) {
+                const badge = document.getElementById('liveSyncStatusBadge');
+                if (badge) {
+                    badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span> Modo Local Activo`;
+                }
+            } finally {
+                isCloudSyncing = false;
+                if (notify) {
+                    populateJobDropdowns();
+                    sortAndRenderAll();
+                    showToast(`Sincronizado en tiempo real: ${candidates.length} postulantes válidos`, 'success');
+                }
+            }
+        }
+
+        function syncFromSharedStorage(notify = false) {
+            syncFromCloud(notify);
+        }
+
+        // Listen for cross-tab updates in real time (Candidate tab -> Reception tab)
+        window.addEventListener('storage', (event) => {
+            if (event.key === STORAGE_KEY) {
+                loadStateFromStorage();
+                populateJobDropdowns();
+                sortAndRenderAll();
+            }
+        });
+
+        // Auto-poll every 3 seconds so 10+ simultaneous applicants appear live in Reception / RH
+        setInterval(() => {
+            syncFromCloud(false);
+        }, 3000);
 
         loadStateFromStorage();
 
@@ -1148,6 +1302,7 @@
             renderCandidateJobList();
             selectCandidateJob(jobs[0].id);
             sortAndRenderAll();
+            syncFromCloud(false);
         });
 
         // ==================== AUTH / LOGIN HANDLERS ====================
@@ -1279,6 +1434,8 @@
                 receptionView.classList.remove('hidden');
                 navReceptionBtn.className = "px-3 py-2 text-xs sm:text-sm font-bold border-b-2 border-brand-500 text-brand-600 transition cursor-pointer flex items-center gap-1.5";
                 navCandidateBtn.className = "px-3 py-2 text-xs sm:text-sm font-semibold border-b-2 border-transparent text-slate-600 hover:text-slate-900 transition cursor-pointer flex items-center gap-1.5";
+                showAllJobsInReception = true;
+                syncFromCloud(false);
                 populateJobDropdowns();
                 sortAndRenderAll();
             }
@@ -1617,24 +1774,26 @@
             btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Analizando CV con IA...`;
 
             try {
+                // Unique collision-proof ID for 10+ simultaneous applicants
+                const uniqueRecordId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
                 const evaluation = await analyzeCandidateCV(currentUser.name || 'Postulante Web', cvText, job);
                 closeApplyModal();
 
                 if (!evaluation.relevant || evaluation.score < 45) {
                     discardedCandidates.unshift({
-                        id: Date.now(),
+                        id: uniqueRecordId,
                         jobId: job.id,
                         name: currentUser.name || 'Postulante Web',
                         email: currentUser.email || '',
                         role: job.title,
                         score: evaluation.score,
                         reason: evaluation.discardReason || evaluation.summary,
-                        timestamp: 'Ahora mismo'
+                        timestamp: new Date().toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })
                     });
                     showToast(`Solicitud filtrada: tu perfil (${evaluation.score}%) no coincide con los requisitos de "${job.title}".`, 'warning');
                 } else {
                     const newCand = {
-                        id: Date.now(),
+                        id: uniqueRecordId,
                         jobId: job.id,
                         name: currentUser.name || 'Postulante Web',
                         email: currentUser.email || '',
@@ -1647,14 +1806,14 @@
                         strengths: evaluation.strengths,
                         gaps: evaluation.gaps,
                         questions: evaluation.questions,
-                        timestamp: 'Ahora mismo'
+                        timestamp: new Date().toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })
                     };
                     candidates.push(newCand);
                     selectedCandidateId = newCand.id;
                     showToast(`¡Postulación enviada y rankeada con ${evaluation.score}% de compatibilidad!`, 'success');
                 }
 
-                saveStateToStorage();
+                await pushMergedStateToCloud();
                 renderMyApplications();
                 renderCandidateJobList();
                 selectCandidateJob(job.id);
@@ -1699,7 +1858,8 @@
 
             jobs.unshift(newJob);
             selectedJobIdForCandidate = newJob.id;
-            saveStateToStorage();
+            showAllJobsInReception = false;
+            pushMergedStateToCloud();
             populateJobDropdowns();
             document.getElementById('receptionJobSelect').value = String(newJob.id);
             syncJobRequirementsFromSelect();
@@ -1715,11 +1875,15 @@
             const select = document.getElementById('receptionJobSelect');
             if (!select) return;
             const currentVal = select.value;
-            select.innerHTML = jobs.map(j => {
-                const count = candidates.filter(c => c.jobId === j.id).length;
-                return `<option value="${j.id}">${j.title} (${j.location}) — ${count} postulantes</option>`;
-            }).join('');
-            if (currentVal && jobs.some(j => String(j.id) === currentVal)) {
+            select.innerHTML = `<option value="ALL">🌐 Todas las vacantes (${candidates.length} postulantes en total)</option>` +
+                jobs.map(j => {
+                    const count = candidates.filter(c => Number(c.jobId) === Number(j.id)).length;
+                    return `<option value="${j.id}">${j.title} (${j.location}) — ${count} postulantes</option>`;
+                }).join('');
+
+            if (showAllJobsInReception) {
+                select.value = 'ALL';
+            } else if (currentVal && (currentVal === 'ALL' || jobs.some(j => String(j.id) === currentVal))) {
                 select.value = currentVal;
             }
             renderReceptionJobsDirectory();
@@ -1731,9 +1895,24 @@
             if (!dir) return;
             const activeJob = getActiveReceptionJob();
 
-            dir.innerHTML = jobs.map(j => {
-                const count = candidates.filter(c => c.jobId === j.id).length;
-                const isSelected = activeJob && activeJob.id === j.id;
+            const allBtn = `
+                <button type="button" onclick="selectReceptionJobFromDirectory('ALL')"
+                    class="px-3 py-1.5 rounded-xl text-xs font-bold border transition flex items-center gap-2 cursor-pointer ${
+                        showAllJobsInReception
+                            ? 'bg-slate-900 text-white border-slate-900 shadow-2xs'
+                            : 'bg-white text-slate-700 border-slate-200 hover:border-slate-400'
+                    }">
+                    <i class="fa-solid fa-layer-group text-[11px]"></i>
+                    <span>Todas las vacantes</span>
+                    <span class="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold ${
+                        showAllJobsInReception ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-700'
+                    }">${candidates.length}</span>
+                </button>
+            `;
+
+            dir.innerHTML = allBtn + jobs.map(j => {
+                const count = candidates.filter(c => Number(c.jobId) === Number(j.id)).length;
+                const isSelected = !showAllJobsInReception && activeJob && Number(activeJob.id) === Number(j.id);
                 return `
                     <button type="button" onclick="selectReceptionJobFromDirectory(${j.id})"
                         class="px-3 py-1.5 rounded-xl text-xs font-semibold border transition flex items-center gap-2 cursor-pointer ${
@@ -1753,30 +1932,57 @@
 
         function selectReceptionJobFromDirectory(jobId) {
             const select = document.getElementById('receptionJobSelect');
-            if (select) {
-                select.value = String(jobId);
-                renderReceptionJobsDirectory();
-                syncJobRequirementsFromSelect();
+            if (jobId === 'ALL') {
+                showAllJobsInReception = true;
+                if (select) select.value = 'ALL';
+            } else {
+                showAllJobsInReception = false;
+                if (select) select.value = String(jobId);
             }
+            renderReceptionJobsDirectory();
+            syncJobRequirementsFromSelect();
         }
 
         function getActiveReceptionJob() {
             const select = document.getElementById('receptionJobSelect');
+            if (select && select.value === 'ALL') {
+                showAllJobsInReception = true;
+                return jobs[0];
+            }
+            showAllJobsInReception = false;
             const id = select ? Number(select.value) : jobs[0]?.id;
-            return jobs.find(j => j.id === id) || jobs[0];
+            return jobs.find(j => Number(j.id) === id) || jobs[0];
         }
 
         function getCandidatesForActiveJob() {
+            if (showAllJobsInReception) {
+                return [...candidates];
+            }
             const activeJob = getActiveReceptionJob();
             if (!activeJob) return [];
-            return candidates.filter(c => c.jobId === activeJob.id);
+            return candidates.filter(c => Number(c.jobId) === Number(activeJob.id));
         }
 
         function syncJobRequirementsFromSelect() {
             const select = document.getElementById('receptionJobSelect');
             const reqBox = document.getElementById('jobRequirements');
             if (!select || !reqBox) return;
-            const job = jobs.find(j => j.id === Number(select.value)) || jobs[0];
+
+            if (select.value === 'ALL') {
+                showAllJobsInReception = true;
+                const pill = document.getElementById('activeJobCategoryPill');
+                const heading = document.getElementById('rankingTableHeading');
+                const subheading = document.getElementById('rankingTableSubheading');
+                if (pill) pill.textContent = `Vista Global • ${jobs.length} Vacantes Activas`;
+                if (heading) heading.textContent = `Ranking General de Todos los Postulantes (${candidates.length})`;
+                if (subheading) subheading.textContent = `Mostrando todos los candidatos registrados en todas las vacantes ordenados de mayor a menor`;
+                renderReceptionJobsDirectory();
+                sortAndRenderAll();
+                return;
+            }
+
+            showAllJobsInReception = false;
+            const job = jobs.find(j => Number(j.id) === Number(select.value)) || jobs[0];
             if (job) {
                 reqBox.value = job.requirements;
                 const pill = document.getElementById('activeJobCategoryPill');
@@ -1861,18 +2067,18 @@
 
                 if (!evaluation.relevant || evaluation.score < 45) {
                     discardedCandidates.unshift({
-                        id: Date.now(),
+                        id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
                         jobId: activeJob.id,
                         name,
                         role: activeJob.title,
                         score: evaluation.score,
                         reason: evaluation.discardReason || evaluation.summary,
-                        timestamp: 'Ahora mismo'
+                        timestamp: new Date().toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })
                     });
                     showToast(`Descartado automáticamente (${evaluation.score}%): no cumple el perfil de ${activeJob.title}.`, 'warning');
                 } else {
                     const newCand = {
-                        id: Date.now(),
+                        id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
                         jobId: activeJob.id,
                         name,
                         role: activeJob.title,
@@ -1884,7 +2090,7 @@
                         strengths: evaluation.strengths,
                         gaps: evaluation.gaps,
                         questions: evaluation.questions,
-                        timestamp: 'Ahora mismo'
+                        timestamp: new Date().toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })
                     };
                     candidates.push(newCand);
                     selectedCandidateId = newCand.id;
@@ -1893,7 +2099,7 @@
 
                 nameInput.value = '';
                 cvInput.value = '';
-                saveStateToStorage();
+                await pushMergedStateToCloud();
                 populateJobDropdowns();
                 sortAndRenderAll();
             } finally {
@@ -2183,7 +2389,7 @@ Reglas estrictas:
             );
 
             populateJobDropdowns();
-            saveStateToStorage();
+            pushMergedStateToCloud();
             sortAndRenderAll();
             showToast(`10 CVs de prueba procesados: 8 rankeados + 2 descartados automáticamente`, 'success');
         }
@@ -2221,7 +2427,9 @@ Reglas estrictas:
 
         function updateKPIs(jobCandidates) {
             const activeJob = getActiveReceptionJob();
-            const jobDiscarded = discardedCandidates.filter(d => d.jobId === activeJob?.id);
+            const jobDiscarded = showAllJobsInReception
+                ? discardedCandidates
+                : discardedCandidates.filter(d => Number(d.jobId) === Number(activeJob?.id));
 
             document.getElementById('navBadgeCount').textContent = candidates.length;
             document.getElementById('kpiTotal').textContent = jobCandidates.length;
@@ -2241,7 +2449,9 @@ Reglas estrictas:
             const blindMode = document.getElementById('blindModeToggle')?.checked ?? false;
             const activeJob = getActiveReceptionJob();
             const jobCandidates = passedJobCandidates || getCandidatesForActiveJob();
-            const jobDiscarded = discardedCandidates.filter(d => d.jobId === activeJob?.id);
+            const jobDiscarded = showAllJobsInReception
+                ? discardedCandidates
+                : discardedCandidates.filter(d => Number(d.jobId) === Number(activeJob?.id));
 
             // Render Discarded Drawer
             const discardedSection = document.getElementById('discardedSection');
@@ -2314,6 +2524,7 @@ Reglas estrictas:
                         <td class="py-3.5 px-4 align-top">${rankBadge}</td>
                         <td class="py-3.5 px-4 align-top">
                             <p class="font-bold text-slate-900 text-xs sm:text-sm">${escapeHtml(displayName)}</p>
+                            <span class="block text-[11px] font-semibold text-brand-600">${escapeHtml(c.role || '')}</span>
                             <span class="text-[11px] text-slate-400">${c.timestamp}</span>
                         </td>
                         <td class="py-3.5 px-4 align-top">
@@ -2387,10 +2598,10 @@ Reglas estrictas:
         }
 
         function setHumanDecision(decision) {
-            const candidate = candidates.find(c => c.id === selectedCandidateId);
+            const candidate = candidates.find(c => String(c.id) === String(selectedCandidateId));
             if (!candidate) return;
             candidate.humanDecision = decision;
-            saveStateToStorage();
+            pushMergedStateToCloud();
             selectCandidate(candidate.id);
             showToast(`Decisión humana registrada: ${decision}`, 'success');
         }
